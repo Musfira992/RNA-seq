@@ -1,0 +1,495 @@
+---
+title: "DESeq2"
+output: html_document
+date: "2025-12-02"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## DESeq Analysis Workflow
+
+### Install and load required libraries
+```
+library(BiocManager)
+BiocManager::install('DESeq2')  
+install.packages("pheatmap")  
+install.packages("RColorBrewer")
+install.packages("ggrepel")
+install.packages("S7", dependencies = TRUE)
+library(DESeq2)
+library(pheatmap)
+library(RColorBrewer)
+library(ggrepel)
+```
+
+### Set the working directory 
+```
+setwd('C:\\Users\\Bubu-3.14\\Desktop\\Bioinformatics\\Data')
+``` 
+
+### Load the count data
+```
+count <- read.csv('count_matrix.csv', header = TRUE, row.names = 1)
+```
+This function reads a csv into R, header = TRUE tells the first row of the CSV contains column names, and row.names = 1 tells R to use the first column of the CSV as row names.
+
+```
+colnames(count) 
+head(count)
+```
+colnames() returns the names of the columns in a data frame or matrix and head() shows the first 6 rows of an object.
+
+### Load sample information
+```
+sample <- read.csv('design.csv', header = TRUE, row.names = 1)
+colnames(sample)
+head(sample)
+```
+
+### Set factor levels
+```
+sample$Treatment <- factor(sample$Treatment)
+sample$Sequencing <- factor(sample$Sequencing)
+```
+Converts the column into a factor, which is R’s way of representing categorical variables.DESeq2 requires categorical variables (like treatment groups, conditions, batches) to be stored as factors, not characters.
+This ensures DESeq2 correctly builds the design formula and fits the model.
+
+### Create a deseq object and import count data and sample information 
+```
+dds <- DESeqDataSetFromMatrix(countData = count, colData = sample, design =~ Sequencing + Treatment)
+```
+This is a DESeq2 function that creates a special object called a DESeqDataSet.
+It is the starting point for DESeq2 analysis. The object will contain: your count matrix (genes × samples), your sample metadata,your experimental design.
+count **must NOT** be normalized yet — DESeq2 requires raw counts.
+
+sample is sample metadata table (colData) where each row corresponds to a sample (exactly same order and sample names as in the count matrix columns). These columns must be factors for DESeq2.
+
+design = ~ Sequencing + Treatment is our statistical model.
+What it means: Gene expression ~ Sequencing platform effect + Treatment effect
+This tells DESeq2 to: account for differences caused by Sequencing platform (a batch effect), estimate the differences caused by Treatment after controlling for Sequencing. This matters because if two sequencing runs behave differently (batch effect), DESeq2 needs to adjust for it. This prevents false positives.
+
+Here treatment is main factor or factor of interest, so it goes last.
+
+### Set the reference for the treatment factor
+```dds$Treatment <- factor(dds$Treatment, levels = c('untreated', 'treated'))
+levels(dds$Treatment)
+```
+
+DESeq2 uses the first level of a factor as the reference for differential expression.By default, R orders factor levels alphabetically, which can cause problems.This converts (or redefines) the Treatment variable as a factor with a specific order of levels.
+
+Here, we are explicitly telling R:
+
+**“untreated” = reference level (baseline)**
+
+**“treated” = comparison group**
+
+So DESeq2 will compute:
+
+**log2FoldChange = treated vs untreated**
+
+### Filtering genes
+
+```
+keep <- rowSums(counts(dds)>=5) >= min(table(sample$Treatment)) 
+dds <- dds[keep, ]
+```
+- counts(dds) >= 5 will produces a TRUE/FALSE matrix. 
+
+- rowSums(counts(dds) >= 5) will count how many samples have ≥5 reads per gene.
+
+- table(sample$Treatment) will count how many samples are in each treatment group.
+
+- min(table(sample$Treatment)) will find the size of the smallest group.
+
+- rowSums(...) >= min(table(...)) will keeps genes that have ≥5 counts in at least as many samples as the smallest experimental group.
+
+If the smallest group has 3 samples, then we keep genes that have at least minimal expression (≥5 reads) in at least 3 samples.
+This avoids:
+
+- extremely low-count genes
+
+- genes that are expressed in only 1 sample
+
+- genes that will not be statistically meaningful
+
+Keep function will subset the DEG dataset and only keep the rows (genes) where keep == TRUE. So, this will removes low-count genes from analysis.
+These lines perform filtering of low-count genes before running DESeq2.
+Filtering:
+
+- increases statistical power,
+
+- removes noise,
+
+- avoids inflated multiple-testing correction,
+
+- speeds up computation,
+
+- prevents false positives.
+
+DESeq2 recommends independent filtering, and this is a common manual filtering step before running the main pipeline.
+```
+sum(keep)
+sum(!keep)
+```
+### DESeq Analysis
+```
+dds <- DESeq(dds) 
+deseq_results <- results(dds) 
+deseq_results
+```
+This is the main DESeq2 function. After this step, the dds object now contains:
+
+- normalized counts
+
+- dispersion estimates
+
+- fitted model parameters
+
+- statistical test results (stored internally)
+
+results(dds) pulls the default contrast results from the fitted dds object.
+
+### Change DESeq object to R object (data frame) so we can easily manipulate 
+```
+deseq_results <- as.data.frame(deseq_results)
+class(deseq_results)
+```
+
+### Order result table by increasing p-value
+```
+deseq_results_ordered <- deseq_results[order(deseq_results$pvalue),]
+head(deseq_results_ordered)
+```
+Convert DESeq results object to a regular data frame, so you can:
+
+- use you can use dplyr, tidyr, ggplot2, etc.
+
+- easier to filter rows
+
+- easier to save as CSV
+
+- easier to inspect
+
+### Making queries
+```
+deseq_results['FBgn0039155',]
+```
+
+### Extract DEGs in response to treatment
+Select genes with significant change in gene expression (adj, p-value below 0.05) and log2FC <1 and >1
+
+**step 1: filter genes based on adj. p-value**
+```
+filtered_genes <- deseq_results %>% 
+ filter(padj < 0.05)
+```
+This keeps only rows where the adjusted p-value is < 0.05.
+%>% comes from dplyr package, and pipes the results data frame into the next function. 
+
+**step 2: filter genes based on log2FC (threshold  1)**
+```
+filtered_genes<- filtered_genes %>%                
+ filter(abs(log2FoldChange)>1)
+```
+This keeps only genes with: 
+
+- adj. p-value < 0.05 
+
+- absolute log2 fold change > 1, meaning:
+
+- log2FC > 1 (upregulated, ≥2-fold increase)
+
+- log2FC < –1 (downregulated, ≥2-fold decrease)
+
+**step 3: save deseq results** 
+```
+write.csv(deseq_results, 'deseq_results_all.csv')
+write.csv(filtered_genes, 'deseq_filtered.csv')
+```
+### Normalize and save counts
+```
+normalized_counts <- counts(dds, normalized= TRUE)
+head(normalized_counts)
+write.csv(normalized_counts,'normalized_count.csv')
+```
+This pulls out the normalized count matrix from the DESeqDataSet.These are not transformed counts (like rlog or vst). They are still integer-like counts, just scaled. Normalized counts are used for **heatmaps, fold-change visualization, QC plots (PCA after transformation) and other exploratory analysis.** It is not used for **calculating differential expression (DESeq2 uses raw counts + model) or direct statistical tests.**
+
+### Visualize results
+**Dispersion plot**
+```
+plotDispEsts(dds)
+```
+This function creates a dispersion plot, one of the key diagnostic plots in DESeq2.
+It visualizes how gene-wise dispersion estimates behave relative to gene expression levels.
+
+This plot helps you verify whether the dispersion estimation process worked correctly.
+
+The plot typically shows:
+
+**1. Black dots**
+
+Each dot = one gene
+
+x-axis = mean normalized count (baseMean)
+
+y-axis = estimated dispersion
+
+These are the gene-wise dispersion estimates before shrinkage.
+
+**2. Red line**
+
+This is the fitted dispersion trend. DESeq2 fits a curve that models how dispersion should change with mean count:
+
+**- Genes with low expression tend to have higher dispersion**
+
+**- Genes with high expression tend to have lower dispersion**
+
+This decreasing trend is characteristic of count data modeled with a Negative Binomial distribution.
+
+**3. Blue points**
+
+These are the final, shrunken dispersions (also called MAP estimates).
+
+DESeq2 “borrows information” across genes so noisy estimates shrink toward the trend.
+
+This helps stabilize variance estimates, especially when sample size is small.
+
+A good dispersion plot shows:
+
+- A smooth red trend line
+
+- Black points scattered around the trend
+
+- Blue points sitting close to the red line
+
+- No weird spikes or discontinuities
+
+- No large clusters far above the trend
+
+A problematic plot might show:
+
+- Huge scatter (noisy dispersion estimates → small sample size)
+
+- A flat red line (model not fitting properly)
+
+- Genes with extremely high dispersion → may indicate outliers or low quality
+
+If the blue points (final dispersion estimates) follow the red line closely, the dispersion estimation is working well.
+
+If black points (gene-wise estimates) are extremely spread out, it means your data has high variability, but DESeq2 handles this with shrinkage.
+**Variance stabilizing transformation**
+```
+vsd <- vst(dds, blind = FALSE) 
+```
+VST stabilizes variance across the range of mean counts, makes high-count genes comparable to low-count genes, and is useful for PCA, clustering, heatmaps.
+
+Using blind = FALSE means VST considers the experimental design
+**Generating PCA plot using transformed values**
+```
+plotPCA(vsd, intgroup=c('Sequencing','Treatment'))
+```
+intgroup tells plotPCA() which sample-level variables to use for grouping.
+Different combinations of shape/color helps to visually see whether samples cluster by treatment or sequencing batch effects exist or are there are outliers
+
+### Heatmap of sample-to-sample distance matrix (with clustering) based on normalized counts
+```
+sampledist <- dist(t(assay(vsd)))
+sampledistmatrix <- as.matrix(sampledist)
+colnames(sampledistmatrix)
+```
+vsd is your variance-stabilized data from vst(dds, blind = FALSE).
+
+assay(vsd) extracts the normalized, transformed expression matrix.
+
+- Rows = genes
+
+- Columns = samples
+
+t(...) transposes the matrix:
+
+- Now rows = samples
+
+- Columns = genes
+(This is necessary because dist() calculates distances between rows.)
+
+dist() computes Euclidean distances between every pair of samples. Result: sampledist is an object containing pairwise sample distances.
+
+
+as.matrix(sampledist) converts the dist object into a symmetric square matrix.
+
+- Rows = samples
+
+- Columns = samples
+
+Each cell shows how similar / different two samples are.
+
+
+- Check sample names for correctness
+
+- Ensure labels match your metadata
+
+- Confirm that no samples were dropped or duplicated
+
+### Set a color scheme
+```
+colorheatmap <- colorRampPalette(rev(brewer.pal(9,"Blues")))(255)
+```
+brewer.pal(9, "Blues") comes from the RColorBrewer package,and returns 9 shades of blue (a predefined ColorBrewer palette). rev(...) reverses the palette.So dark blues become light and light become dark, and colorRampPalette(...) creates a function that can interpolate smoothly between the colors in your palette.(255) calls that function to generate 255 smoothly transitioning colors.
+
+### Generate heatmap
+```
+pheatmap(sampledistmatrix, clustering_distance_rows = sampledist,
+         clustering_distance_cols = sampledist, col=colorheatmap)
+```
+We are giving pheatmap the square matrix of sample-to-sample distances.
+
+- Rows = samples
+
+- Columns = samples
+
+- Cell values = distance between sample pairs (low distance → samples are similar, high distance → samples differ)
+
+The heatmap helps visually identify clustering, batch effects, replicates grouping, and outliers.
+
+clustering_distance_rows = sampledist ensures clustering is based on your Euclidean distance computation and not recalculated internally
+
+clustering_distance_cols = sampledist. Same as above, but for columns.Because the matrix is symmetrical (distance matrix), row and column dendrograms are identical.
+
+col = colorheatmap adds your custom 255-shade blue palette: Darker areas → higher distances, Lighter areas → lower distances
+
+### Heatmap using log transformed normalized counts
+```
+top_hits <- deseq_results[order(deseq_results$padj), ][1:10,]
+top_hits <- row.names(top_hits)
+top_hits
+rld <- rlog(dds, blind = FALSE)
+pheatmap(assay(rld)[top_hits,],cluster_rows = FALSE, show_rownames = TRUE, cluster_cols = FALSE)
+pheatmap(assay(rld)[top_hits,])
+annot_info <- as.data.frame(colData(dds)[,c('Sequencing','Treatment')])
+pheatmap(assay(rld)[top_hits,],cluster_rows = FALSE,show_rownames = TRUE, cluster_cols = FALSE,annotation_col = annot_info)
+```
+top_hits selects the top 10 genes after ordering all genes by adjusted p-value (smallest = most significant).
+row.names(top_hits) extracts the row names (gene IDs)
+
+rld transformation stabilizes variance across samples. Good for visualizations, especially heatmaps.
+
+**Best Practice: Avoid using rlog for large datasets (vsd is faster). Prefer VST for large datasets. Filter before ordering to filter out top genes with NA p adj.**
+
+This heatmap shows: 
+
+- Rows = top 10 genes
+
+- Columns = samples
+
+- Color = log-transformed expression
+
+- Row clustering off (since only 10 genes)
+
+- Column clustering off (samples are shown in metadata order)
+
+pheatmap(assay(rld)[top_hits,],cluster_rows = FALSE, show_rownames = TRUE, cluster_cols = FALSE) produces heatmap of top genes
+
+pheatmap(assay(rld)[top_hits,]) produces heatmap with clustering. Both rows and columns are clustered using hierarchical clustering. This allows you to see: Which genes cluster together or whether treated vs untreated samples separate naturally
+
+annot_info <- as.data.frame(colData(dds)[,c('Sequencing','Treatment')]) adds sample annotations to help visually confirm: batch effects, treatment-specific expression patterns or sample grouping.
+
+### Heatmap of z-scores
+```
+cal_z_score <- function(x){(x-mean(x))/sd(x)}
+zscore_all <- t(apply(normalized_counts, 1, cal_z_score))
+zscore_subset <- zscore_all[top_hits,]
+pheatmap(zscore_subset)
+
+```
+A z-score heatmap highlights:
+
+**- Over-expressed (high z-score)**
+
+**- Under-expressed (low z-score)**
+
+**- Relative expression patterns across samples, regardless of raw magnitude**
+
+Very useful for visualizing patterns across the top DE genes.
+
+### Why We Use Z-Scores in Heatmaps
+**1. Genes have very different expression scales**
+
+Some genes have: 50,000 counts, others only 50 counts and others 0.5 counts. If we plot raw or normalized values directly, high-expression genes would dominate and low-expression genes would look flat, and patterns would get buried. Z-scores fix this.
+
+**2. Z-scores center each gene around its own mean**
+
+**Formula: z = (x – mean(x)) / sd(x)**
+
+For each gene:mean → becomes 0
+
+- values above mean → positive (overexpressed)
+
+- values below mean → negative (underexpressed)
+
+This removes differences in magnitude across genes.
+
+**3. Z-scores standardize variation**
+
+Dividing by SD gives each gene: the same variance, the same dynamic range. This ensures that the patterns of relative up/down expression are highlighted, each gene contributes equally to clustering, and no single high-count gene overwhelms the heatmap.
+
+**4. Makes clustering more meaningful**
+
+Clustering on raw counts would cluster based on absolute expression differences. Clustering on z-scores clusters based on patterns:
+
+**Example:**
+
+Gene A: low in controls, high in treatment
+
+Gene B: much lower overall counts, but same pattern
+
+Raw counts → patterns look different
+
+Z-scores → patterns look identical and cluster together
+
+We use z-scores to visualize patterns, not absolute expression. Z-scores answer which genes go up or down in each sample? Are treated replicates consistently upregulated? Do certain genes move together across samples? Not how high were the raw counts?
+
+Z-scores remove gene-specific scale and highlight relative expression patterns.Or even simpler: Z-scores let you compare apples to oranges.
+
+### MA plot
+```
+plotMA(dds,ylim=c(-2,2))
+```
+
+It creates an MA plot using the DESeq2 object before shrinkage.
+
+- Each dot = one gene.
+
+- DESeq2 automatically highlights significant genes in blue (padj < 0.1 by default).
+
+- X-axis: mean expression
+
+- Left side = low expression genes (more noisy)
+
+- Right side = high expression genes (more stable)
+
+- Y-axis: log2 fold change
+
+- LFC = upregulated in treatment
+
+- -LFC = downregulated in treatment
+
+- ~0 = no difference
+
+**Why use ylim = c(-2, 2)?**
+
+It zooms in the fold-change range:
+
+- Focuses your view on genes with moderate but meaningful changes
+
+- Makes the plot easier to interpret
+
+- Prevents extreme values from squashing the center
+
+Without it, large fold changes may make the plot look compressed.
+
+**Important note**
+
+This MA plot does not use shrunken fold changes.
+
